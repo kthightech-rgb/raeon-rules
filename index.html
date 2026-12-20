@@ -613,7 +613,7 @@ $('btnCfgTest').addEventListener('click', async () => {
   const c = readCfg(); localStorage.setItem(CFG_KEY, JSON.stringify(c));
   $('cfgMsg').textContent = '확인 중…'; const msg = [];
   if (c.oc) msg.push((await checkLaw()) ? '법령 ✅' : '법령 ❌ OC 확인 필요(오타 또는 승인 전)'); else msg.push('법령 OC 미입력');
-  if (c.key && c.kapt) { try { const it = await kaptCall('getAphusBassInfoV5', c); msg.push(it ? `K-apt ✅ ${it.kaptName}` : 'K-apt ❌ 단지코드 확인'); } catch (e) { msg.push('K-apt ❌ ' + e.message); } }
+  if (c.key && c.kapt) { try { const it = await kaptCall('Bass', c); msg.push(it ? `K-apt ✅ ${it.kaptName}` : 'K-apt ❌ 단지코드 확인'); } catch (e) { msg.push('K-apt ❌ ' + e.message); } }
   else msg.push('K-apt 인증키·단지코드 미입력');
   $('cfgMsg').textContent = msg.join(' · ');
 });
@@ -662,17 +662,34 @@ $('aptResults').addEventListener('click', e => {
   saveApt();
 });
 
-/* K-apt 기본정보 (AptBasisInfoServiceV5) */
+/* K-apt 「국토교통부_공동주택 기본 정보제공 서비스」: 공공데이터포털은 2026.12 현재 V6만 신청 가능.
+   V6를 먼저 부르고, 인증키가 예전 V5에만 승인된 경우(코드 30·31·20)에는 V5로 다시 부른다. */
+var KAPT_VER = null;
+async function kaptRaw(kind, c) { // kind: 'Bass'(기본) | 'Dtl'(상세) → {status, text}
+  var vers = KAPT_VER === 'V5' ? ['V5', 'V6'] : ['V6', 'V5'], first = null;
+  for (var i = 0; i < vers.length; i++) {
+    var v = vers[i];
+    var r = await fetch('https://apis.data.go.kr/1613000/AptBasisInfoService' + v + '/getAphus' + kind + 'Info' + v + '?serviceKey=' + encodeURIComponent(c.key) + '&kaptCode=' + encodeURIComponent(c.kapt) + '&_type=json');
+    var res = { status: r.status, text: await r.text() };
+    var m = /"returnReasonCode"\s*:\s*"(\d+)"|<returnReasonCode>(\d+)</.exec(res.text), code = m ? (m[1] || m[2]) : '';
+    if (!code) { KAPT_VER = v; return res; }
+    if (!first) first = res;
+    if (['30', '31', '20'].indexOf(code) < 0) return res;
+  }
+  return first;
+}
+function kaptItem(j) { return (j && ((j.response && j.response.body && j.response.body.item) || (j.body && j.body.item))) || null; }
+
 async function kaptCall(op, c, tries = 3) {
   for (let i = 0; i < tries; i++) { try { return await kaptCall1(op, c); } catch (e) { if (!/04/.test(e.message) || i === tries - 1) throw e; await new Promise(r => setTimeout(r, 1200)); } }
 }
 async function kaptCall1(op, c) {
-  const r = await fetch(`https://apis.data.go.kr/1613000/AptBasisInfoServiceV5/${op}?serviceKey=${encodeURIComponent(c.key)}&kaptCode=${encodeURIComponent(c.kapt)}&_type=json`);
-  const t = await r.text(); let j; try { j = JSON.parse(t); } catch (e) { throw new Error(/SERVICE_KEY|등록되지/.test(t) ? '인증키 미등록 또는 활용신청 미승인' : '응답 해석 실패'); }
+  const r = await kaptRaw(op, c);
+  const t = r.text; let j; try { j = JSON.parse(t); } catch (e) { throw new Error(/SERVICE_KEY|등록되지/.test(t) ? '인증키 미등록 또는 활용신청 미승인' : '응답 해석 실패'); }
   const code = j?.OpenAPI_ServiceResponse?.cmmMsgHeader?.returnReasonCode;
-  if (code === '30') throw new Error('인증키 미등록 또는 「공동주택 기본 정보제공 서비스」 활용신청 미승인');
+  if (code === '30') throw new Error('인증키가 「국토교통부_공동주택 기본 정보제공 서비스」(현재 V6)에 활용신청·승인되지 않았습니다. 공공데이터포털 → 마이페이지 → 활용신청 현황에서 「승인」인지 확인해 주세요(방금 승인됐다면 1~2시간 뒤 다시 시도)');
   if (code) throw new Error('오류 코드 ' + code);
-  return j?.response?.body?.item || null;
+  return kaptItem(j);
 }
 const ymd = s => /^\d{8}$/.test(s || '') ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
 const SRC = new Set(S.apt._src || []);
@@ -686,7 +703,7 @@ $('btnAptLoad').addEventListener('click', async () => {
   if (!c.key || !c.kapt) { m.innerHTML = '<div class="alert warn">연결 설정에서 공공데이터포털 인증키와 K-apt 단지코드를 먼저 넣어 주세요. 없으면 아래 칸을 직접 채우셔도 됩니다.</div>'; return; }
   m.innerHTML = '<div class="alert info">K-apt에서 불러오는 중…</div>';
   try {
-    const b = await kaptCall('getAphusBassInfoV5', c); const d = await kaptCall('getAphusDtlInfoV5', c).catch(() => null);
+    const b = await kaptCall('Bass', c); const d = await kaptCall('Dtl', c).catch(() => null);
     if (!b) throw new Error('단지코드에 해당하는 단지가 없습니다');
     setVal('a_name', b.kaptName, 1); setVal('a_addr', b.doroJuso || b.kaptAddr, 1);
     setVal('a_hh', Math.round(b.kaptdaCnt || b.hoCnt || 0) || '', 1); setVal('a_dong', b.kaptDongCnt, 1);
